@@ -180,7 +180,7 @@ async function main() {
     ...Object.keys(keep).filter((k) => AT_ESPRIM.has(String(keep[k].over || "").trim())),
   ]);
   const rows = []; let shippedOut = 0;
-  const seen = (state.seen ||= {});   // エスプリム在庫に初めて載った日（到着日がチャットに無い時の代わり）
+  const firstSeen = (state.seen ||= {});   // エスプリム在庫に初めて載った日（到着日がチャットに無い時の代わり）
   for (const key of stockKeys) {
     const s = items[key] || {}, sl = sheetLot[key], k = keep[key] || {}, lot = lots[key];
     const [date, folder] = key.split("|");
@@ -189,8 +189,8 @@ async function main() {
     if (s.matched && !lot) { shippedOut++; continue; }                           // 一元管理で輸送中（インボイス取込）になった＝もうエスプリムに無い
     if (!lot && !sl && Date.now() - (s.upd || 0) > 45 * 86400000) continue;      // 一元管理に無く、45日報告もシートも無い
     const fromChat = AT_ESPRIM.has(s.stage);
-    seen[key] ||= today;
-    const arriveDate = /^\d{4}-\d{2}-\d{2}$/.test(s.arrive || "") ? s.arrive : seen[key], arriveBy = arriveDate === s.arrive ? "チャットの報告" : "在庫に載った日";
+    firstSeen[key] ||= today;
+    const arriveDate = /^\d{4}-\d{2}-\d{2}$/.test(s.arrive || "") ? s.arrive : firstSeen[key], arriveBy = arriveDate === s.arrive ? "チャットの報告" : "在庫に載った日";
     const stage = over || (fromChat ? s.stage : sl.best.stage);
     const b = state.box[folder] || {}, c = costs[folder];
     const perBox = Number(b.perBox) || (sl && sl.perBox) || Number(k.perBox) || (c && c.perBox) || 0;
