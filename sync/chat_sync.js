@@ -180,6 +180,7 @@ async function main() {
     ...Object.keys(keep).filter((k) => AT_ESPRIM.has(String(keep[k].over || "").trim())),
   ]);
   const rows = []; let shippedOut = 0;
+  const seen = (state.seen ||= {});   // エスプリム在庫に初めて載った日（到着日がチャットに無い時の代わり）
   for (const key of stockKeys) {
     const s = items[key] || {}, sl = sheetLot[key], k = keep[key] || {}, lot = lots[key];
     const [date, folder] = key.split("|");
@@ -188,6 +189,8 @@ async function main() {
     if (s.matched && !lot) { shippedOut++; continue; }                           // 一元管理で輸送中（インボイス取込）になった＝もうエスプリムに無い
     if (!lot && !sl && Date.now() - (s.upd || 0) > 45 * 86400000) continue;      // 一元管理に無く、45日報告もシートも無い
     const fromChat = AT_ESPRIM.has(s.stage);
+    seen[key] ||= today;
+    const arriveDate = /^\d{4}-\d{2}-\d{2}$/.test(s.arrive || "") ? s.arrive : seen[key], arriveBy = arriveDate === s.arrive ? "チャットの報告" : "在庫に載った日";
     const stage = over || (fromChat ? s.stage : sl.best.stage);
     const b = state.box[folder] || {}, c = costs[folder];
     const perBox = Number(b.perBox) || (sl && sl.perBox) || Number(k.perBox) || (c && c.perBox) || 0;
@@ -198,7 +201,7 @@ async function main() {
     const rec = AT_ESPRIM.has(stage) ? recommend(recLot, products, cfg, perBox, c, groups) : null;
     rows.push({ key, room: s.room || (sl && sl.room) || "", stage, date: date === "日付不明" ? "" : date, folder, name: (lot && lot.name) || folderName(folder), remain: qty || "",
       items: lot ? lot.items.map((i) => `${i.vari || i.code} ${i.remain}`).join("、") : "",
-      arrive: (s.arrive || "").slice(5).replace("-", "/"), boxes, cbm, perBox,
+      arrive: (s.arrive || "").slice(5).replace("-", "/"), arriveDate, arriveBy, boxes, cbm, perBox,
       rec: rec ? rec.label : "", recSummary: rec ? rec.summary : "", recDetail: rec ? (rec.office !== "UF在庫" ? `【${rec.office}：コンテナ不可】\n` : "") + rec.detail : "", minDays: rec ? rec.minDays : null,
       source: [fromChat ? "チャット" : "", sl ? "シート" : "", lot ? "" : "（一元管理に発注なし）"].filter(Boolean).join("＋").replace("＋（", "（"),
       sheet: sl ? sl.parts.join("\n") : "", text: s.text || (sl ? sl.text : ""), at: s.time ? jst(s.time * 1000) : "", _rec: rec, _new: arrived.has(key),
@@ -228,6 +231,7 @@ async function main() {
     .map((u) => ({ reason: u.reason, msgId: u.msgId, time: u.time, who: u.who || "", room: u.room || "", text: u.text }));
   for (const k2 of Object.keys(items)) if (!lots[k2] && Date.now() - (items[k2].upd || 0) > 60 * 86400000) delete items[k2];
   for (const k2 of Object.keys(eta)) if (!lots[k2]) delete eta[k2];
+  { const on = new Set(rows.map((r) => r.key)); for (const k2 of Object.keys(state.seen || {})) if (!on.has(k2) && Date.parse(today) - Date.parse(state.seen[k2]) > 120 * 86400000) delete state.seen[k2]; }
 
   const count = {}; for (const r of rows) count[r.stage] = (count[r.stage] || 0) + 1;
   const summary = `参考シート 輸送日数${Object.keys(lead).length ? "あり" : "なし"}・原価${Object.keys(costs).length ? Object.keys(costs).length + "品番" : "なし"}・コンテナ計算 ${sheetItems}行（品番不明 ${sheetUnknown.length}）・teps-2 事務所在庫 ${Object.values(groups).filter((g) => g === "事務所在庫").length}品・UF出荷の未着 ${unarrivedN}件 ／ メッセージ ${fetched}件（新規 ${fresh}）／ 報告 ${applied}件・納期 ${leadReplies.length}件 ／ エスプリム在庫 ${rows.length}件（${Object.entries(count).map(([k2, v]) => `${k2}${v}`).join("・")}・一元管理で出荷済み ${shippedOut}）／ 生産管理 ${prodRows.length}件 ／ 未判定 ${state.unknown.length + sheetUnknown.length}件 ／ 推奨 OCS ${rows.filter((r) => r.rec === "OCS").length}・混載便 ${rows.filter((r) => r.rec === "混載便").length}`;
@@ -241,7 +245,7 @@ async function main() {
   const clean = (o) => JSON.parse(JSON.stringify(o, (k, v) => (k.startsWith("_") || v === undefined ? undefined : v === Infinity ? null : v)));
   await db.collection("esprim").doc("stock").set({ updatedAt: new Date(), basis, cfg: { lclDays: cfg.lclDays, containerDays: cfg.containerDays, safetyDays: cfg.safetyDays, ocsDays: cfg.ocsDays || null, containerCbm: cfg.containerCbm },
     lots: clean(rows.map((r) => ({ key: r.key, room: r.room, stage: r.stage, date: r.date, folder: r.folder, name: r.name, qty: r.remain || 0, boxes: r.boxes || 0, cbm: r.cbm || 0, perBox: r.perBox || 0, boxCbm: r.boxCbm,
-      office: r.office, source: r.source, rec: r.rec, recSummary: r.recSummary, recDetail: r.recDetail, minDays: r.minDays, arrive: r.arrive, sheet: r.sheet, text: r.text, at: r.at, colors: r.colors }))) });
+      office: r.office, source: r.source, rec: r.rec, recSummary: r.recSummary, recDetail: r.recDetail, minDays: r.minDays, arrive: r.arrive, arriveDate: r.arriveDate, arriveBy: r.arriveBy, sheet: r.sheet, text: r.text, at: r.at, colors: r.colors }))) });
   await db.collection("esprim").doc("prod").set({ updatedAt: new Date(), rows: clean(prodRows) });
   const alerts = rows.filter((r) => r._new && r._rec && r._rec.mode > 0);
   let notified = 0;
@@ -250,7 +254,7 @@ async function main() {
       alerts.map((r) => `■ ${r.folder} ${r.name}（${r.date ? r.date.slice(5).replace("-", "/") + "発注分・" : ""}${r.stage}）→ ${r.rec} 推奨\n${r.recDetail}`).join("\n\n") + "[/info]";
     try { await postMessage(token, cfg.notifyRoomId, body); notified = alerts.length; } catch (e) { console.error("[chat] 通知に失敗（続行）:", e.message); }
   }
-  await stateRef.set({ last: state.last, items: state.items, eta: state.eta, lots: null, unknown: state.unknown, box: state.box, groups: state.groups || {}, groupsDate: state.groupsDate || "", formatVer: state.formatVer || 0, formatSheet: state.formatSheet || "", updatedAt: new Date(), summary });
+  await stateRef.set({ last: state.last, items: state.items, eta: state.eta, lots: null, unknown: state.unknown, box: state.box, seen: state.seen || {}, groups: state.groups || {}, groupsDate: state.groupsDate || "", formatVer: state.formatVer || 0, formatSheet: state.formatSheet || "", updatedAt: new Date(), summary });
   console.log(`[chat] ${summary}${notified ? ` ／ 通知 ${notified}件` : ""}${sh ? "" : " ／ シート未設定"}`);
   console.log(`[chat] 完了 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   if (failed === cfg.rooms.length) process.exit(1);
