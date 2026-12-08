@@ -146,7 +146,7 @@ export async function readDeleted(db) {
 
 // 古い履歴・完了発注の自動整理（既定: 約1年=400日より前を削除）
 //   history: 400日より前を全削除
-//   orders : 400日より前 かつ 完了(closed/delivered/received) のみ削除（進行中は年齢問わず保持）
+//   orders : 発注日が400日より前 かつ 完了(closed/delivered/received) のみ削除（進行中は年齢問わず保持。お届け済みはお届け日から400日残す）
 export async function cleanupOld(db, days = 400) {
   const cutoff = new Date(Date.now() - days * 86400000);
   const cutoffStr = cutoff.toISOString().slice(0, 10);
@@ -168,7 +168,8 @@ export async function cleanupOld(db, days = 400) {
   // orders: date < cutoff かつ 完了
   try {
     const oSnap = await db.collection("orders").where("date", "<", cutoffStr).get();
-    const old = oSnap.docs.filter((d) => DONE.has(d.data().status));
+    // お届け済みは「お届け日」から数える（発注が古くても、届いてから約1年は記録を残す）
+    const old = oSnap.docs.filter((d) => { const o = d.data(); return DONE.has(o.status) && !(o.delivDate && o.delivDate >= cutoffStr); });
     await commitBatch(old); delOrd = old.length;
   } catch (e) { console.error("[cleanup] orders:", e.message); }
   return { delHist, delOrd, cutoff: cutoffStr };
