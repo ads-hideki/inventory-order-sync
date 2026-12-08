@@ -189,10 +189,13 @@ export function recommend(lot, products, cfg, perBox, cost, groups = {}) {
     const days = daily > 0 ? (stock + unarrived + transit + planned) / daily : Infinity;
     const box = (q) => (perBox > 0 ? Math.ceil(q / perBox) * perBox : q);
     // OCS は「混載便が届くまで＋安全日数」の分だけ。混載便は「コンテナが届くまで＋安全日数」の分。残りがコンテナ（事務所在庫は残りも混載便）
-    const safe = Number(cfg.safetyDays) || 0, lclTo = cfg.lclDays + safe, contTo = cfg.containerDays + safe;
+    const rank = p.rank || "";
+    const safe = (Number(cfg.safetyDays) || 0) + (rank === "A" ? Number(cfg.rankAExtra) || 0 : 0), lclTo = cfg.lclDays + safe, contTo = cfg.containerDays + safe;   // Aランクは余裕を多めに
     const cap = it.remain == null ? Infinity : it.remain;                                   // 数量が分からない時（一元管理に発注なし）は上限なし・コンテナ分は出さない
     let ocsQty = 0, lclQty = 0;
-    if (days < lclTo) ocsQty = Math.min(box(Math.ceil(daily * (lclTo - days))), cap);
+    const noOcs = rank === "C";                                                              // Cランクは OCS を使わず混載便まで待つ
+    const cWait = noOcs && days < cfg.lclDays ? Math.ceil(cfg.lclDays - days) : 0;            // その間に欠品しそうな日数（余裕なしで数える）
+    if (days < lclTo && !noOcs) ocsQty = Math.min(box(Math.ceil(daily * (lclTo - days))), cap);
     if (office) lclQty = isFinite(cap) ? Math.max(0, cap - ocsQty) : 0;                    // 事務所在庫は残りを全部 混載便
     else if (days < contTo) lclQty = Math.min(box(Math.ceil(daily * (contTo - Math.max(days, lclTo)))), cap - ocsQty);
     const contQty = office || !isFinite(cap) ? 0 : Math.max(0, cap - ocsQty - lclQty);
@@ -203,7 +206,10 @@ export function recommend(lot, products, cfg, perBox, cost, groups = {}) {
     tot.ocs += ocsQty; tot.lcl += lclQty; tot.cont += contQty;
     // 根拠（アプリの「OCSにした根拠」用）: 在庫・未着・輸送中・別ロット・1日の販売・混載便／コンテナで届くまでの日数（余裕込み）
     per.push({ code: it.code, vari: it.vari || "", remain: isFinite(cap) ? cap : null, ocs: ocsQty, lcl: lclQty, cont: contQty, days: isFinite(days) ? Math.floor(days) : null, office, gap,
-      stock, unarrived, transit, planned, daily: Math.round(daily * 10) / 10, lclTo, contTo });
+      stock, unarrived, transit, planned, daily: Math.round(daily * 10) / 10, lclTo, contTo, rank, safe, cWait,
+      monthly: Number(p.monthly) || 0, demand: Number(p.demand) || 0,   // 倉庫ごとの在庫（office は「事務所在庫の商品か」に使っているので s〜 の名前で持つ）
+      sOffice: Math.max(0, Number(p.office) || 0), sUf: Math.max(0, Number(p.warehouse) || 0), sFba: Math.max(0, Number(p.fba) || 0), sRsl: Math.max(0, Number(p.rsl) || 0), prod: Math.max(0, Number(p.prod) || 0) });
+    if (cWait > 0) rows.push({ code: it.code, vari: it.vari, mode: 0, note: true, cWait, stock, unarrived, transit, planned, days: d, office });
     if (ocsQty > 0) rows.push({ code: it.code, vari: it.vari, mode: 2, qty: ocsQty, stock, unarrived, transit, planned, days: d, office, gap, extra: extra(ocsQty, cost && cost.ocs), noCost: !!cost && !(cost.ocs > 0) });
     if (lclQty > 0 && (!office || ocsQty > 0 || days < cfg.containerDays)) rows.push({ code: it.code, vari: it.vari, mode: 1, qty: lclQty, stock, unarrived, transit, planned, days: d, office, extra: office ? 0 : extra(lclQty, cost && cost.lcl) });
     if (ocsQty > 0) worst = 2; else if (lclQty > 0 && !office) worst = Math.max(worst, 1);
@@ -213,7 +219,7 @@ export function recommend(lot, products, cfg, perBox, cost, groups = {}) {
   rows.sort((a, b) => b.mode - a.mode || (a.days ?? 1e9) - (b.days ?? 1e9));
   const label = worst === 2 ? "OCS" : worst === 1 ? "混載便" : "コンテナ";
   const dest = (r) => (r.mode === 2 ? "OCS→事務所" : r.office ? "混載→事務所" : "混載→UF");
-  const detail = rows.map((r) => `${dest(r)} ${r.vari || r.code} ${r.qty}個（在庫${r.stock}${r.unarrived ? "＋未着" + r.unarrived : ""}${r.transit ? "＋輸送中" + r.transit : ""}${r.planned ? "＋別ロットで手配" + r.planned : ""}${r.days != null ? "・あと" + r.days + "日" : ""}` +
+  const detail = rows.map((r) => r.note ? `Cランクのため OCS なし ${r.vari || r.code}（あと${r.days ?? "?"}日）\n　⚠ 混載便が届くまで約${r.cWait}日欠品の見込み` : `${dest(r)} ${r.vari || r.code} ${r.qty}個（在庫${r.stock}${r.unarrived ? "＋未着" + r.unarrived : ""}${r.transit ? "＋輸送中" + r.transit : ""}${r.planned ? "＋別ロットで手配" + r.planned : ""}${r.days != null ? "・あと" + r.days + "日" : ""}` +
     (r.extra > 0 ? `・${r.office && r.mode === 2 ? "混載比" : "コンテナ比"} +${yen(r.extra)}` : r.mode === 2 && r.noCost ? "・OCS料金未登録" : "") + "）" +
     (r.gap > 0 ? `\n　⚠ OCSでも届くまで約${r.gap}日欠品の見込み` : "")).join("\n");
   const extraTotal = rows.reduce((s, r) => s + (r.extra || 0), 0);
