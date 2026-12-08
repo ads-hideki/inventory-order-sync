@@ -179,10 +179,25 @@ async function main() {
     ...Object.keys(sheetLot).filter((k) => sheetLot[k].best && (cfg.sheetOnlyRows !== false || AT_ESPRIM.has((items[k] || {}).stage))),   // sheetOnlyRows=false でチャットに無い商品はシートだけでは載せない
     ...Object.keys(keep).filter((k) => AT_ESPRIM.has(String(keep[k].over || "").trim())),
   ]);
+  // 発注日の分からないチャット報告（日付不明|品番）は、同じ品番のロットがエスプリムにあればそちらにまとめる（同じ現物を二重に数えない）
+  //   例:「明日出荷予定のコンテナ分 011Bを検品中です」→ シートの 10/09 発注分 011 と同じ物
+  const merged = {};
+  for (const k0 of [...stockKeys]) {
+    if (!k0.startsWith("日付不明|")) continue;
+    const f0 = k0.split("|")[1];
+    const same = [...stockKeys].filter((k) => k !== k0 && k.split("|")[1] === f0 && !k.startsWith("日付不明|")).sort().reverse();
+    if (!same.length) continue;
+    stockKeys.delete(k0); merged[same[0]] = items[k0];
+  }
+  // 同じ型番のロットが2つ以上ある時は、古いロットから順に推奨を出し、先のロットで手配した数（OCS・混載便）を次のロットでは在庫とみなす
+  const planned = {};
+  const keyOrder = [...stockKeys].sort((a, b) => { const [da, fa] = a.split("|"), [db, fb] = b.split("|"); return fa.localeCompare(fb) || (da === "日付不明") - (db === "日付不明") || da.localeCompare(db); });
   const rows = []; let shippedOut = 0;
   const firstSeen = (state.seen ||= {});   // エスプリム在庫に初めて載った日（到着日がチャットに無い時の代わり）
-  for (const key of stockKeys) {
-    const s = items[key] || {}, sl = sheetLot[key], k = keep[key] || {}, lot = lots[key];
+  for (const key of keyOrder) {
+    const m0 = merged[key], s0 = items[key] || {};
+    const s = m0 && AT_ESPRIM.has(m0.stage) && (!s0.time || m0.time > s0.time) ? { ...s0, stage: m0.stage, time: m0.time, who: m0.who, text: m0.text, arrive: s0.arrive || m0.arrive, room: s0.room || m0.room, upd: Math.max(s0.upd || 0, m0.upd || 0) } : s0;
+    const sl = sheetLot[key], k = keep[key] || {}, lot = lots[key];
     const [date, folder] = key.split("|");
     const over = String(k.over || "").trim();
     if (over === "出荷済") continue;                                            // 手入力で外す
@@ -198,7 +213,9 @@ async function main() {
     let boxes = (sl && sl.boxes) || s.boxes || 0, cbm = (sl && Math.round(sl.cbm * 100) / 100) || s.cbm || 0;
     if (!boxes && perBox && qty) { boxes = Math.ceil(qty / perBox); if (b.boxCbm) cbm = Math.round(boxes * b.boxCbm * 100) / 100; }
     const recLot = lot || { items: folderCodes(folder).map((x) => ({ ...x, remain: null })) };   // 一元管理に発注なし＝色別の数は分からない
-    const rec = AT_ESPRIM.has(stage) ? recommend(recLot, products, cfg, perBox, c, groups) : null;
+    const recProducts = new Proxy(products, { get: (t, code) => (t[code] && planned[code] ? { ...t[code], planned: planned[code] } : t[code]) });
+    const rec = AT_ESPRIM.has(stage) ? recommend(recLot, recProducts, cfg, perBox, c, groups) : null;
+    if (rec) for (const x of rec.per) if (x.ocs || x.lcl) planned[x.code] = (planned[x.code] || 0) + (x.ocs || 0) + (x.lcl || 0);
     rows.push({ key, room: s.room || (sl && sl.room) || "", stage, date: date === "日付不明" ? "" : date, folder, name: (lot && lot.name) || folderName(folder), remain: qty || "",
       items: lot ? lot.items.map((i) => `${i.vari || i.code} ${i.remain}`).join("、") : "",
       arrive: (s.arrive || "").slice(5).replace("-", "/"), arriveDate, arriveBy, boxes, cbm, perBox,
