@@ -32,7 +32,7 @@ import { initFirestore, readSnapshotProducts } from "./lib/firestore.js";
 const DRY = process.argv.includes("--dry-run");
 const arg = (name) => { const a = process.argv.find((x) => x.startsWith(`--${name}=`)); return a ? a.slice(name.length + 3) : ""; };
 const jst = (ms) => new Date(ms + 9 * 3600000).toISOString().slice(0, 16).replace("T", " ");
-const DEF = { lclDays: 16, containerDays: 29, lclWait: 3, containerWait: 7, containerCbm: 68, safetyDays: 3, rankAExtra: 4 };   // rankAExtra: Aランクは余裕を この日数だけ多く取る   // safetyDays: 欠品しないための余裕（日）   // lclDays/containerDays は入力シートが読めない時の日数（2026-11 の実績: 混載13＋3・コンテナ22＋7）
+const DEF = { lclDays: 16, containerDays: 29, lclWait: 3, containerWait: 7, containerCbm: 68, safetyDays: 3, rankSafety: { A: 5, B: 3, C: 1 }, rankNoOcs: true };   // rankSafety: ランク別の余裕日数（アプリの「推奨の設定」で変えられる）／rankNoOcs: C は OCS を使わない   // safetyDays: 欠品しないための余裕（日）   // lclDays/containerDays は入力シートが読めない時の日数（2026-11 の実績: 混載13＋3・コンテナ22＋7）
 
 // 生産中の発注（まとめ文書＋その後に画面で変わった分。画面と同じ読み方で、読み取りを数件に抑える）
 async function readOpenOrders(db, meta) {
@@ -112,18 +112,37 @@ async function main() {
   const todayJ = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
   if (state.groupsDate !== todayJ) try { state.groups = await fetchGroups(); state.groupsDate = todayJ; } catch (e) { console.error("[chat] teps-2 のグループを読めません（前回の値で続行）:", e.message); }
   const groups = state.groups || {};
+  // 輸送日数（入力シートの実績）・今日の日付・ランク別の余裕日数
+  if (lead.lcl) cfg.lclDays = lead.lcl.p80 + cfg.lclWait;
+  if (lead.container) cfg.containerDays = lead.container.p80 + cfg.containerWait;
+  cfg.rankSafety = { ...DEF.rankSafety, ...(cfg.rankSafety || {}) };
+  cfg.today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+  if (lead.ocs) cfg.ocsDays = lead.ocs.p80;
+  // 輸送中（一元管理の輸送中タブ = orders の status "transit"）を、お届け予定日ごとに持つ（推奨は届く日に在庫に足して計算する）
+  //   お届け予定日が無いものは 発送日（無ければ今日）＋輸送日数（コンテナ／それ以外）で見込む。予定日を過ぎてまだ届いていないものは今日届く扱い
+  let transitN = 0, transitEst = 0;
+  try {
+    const os = await db.collection("orders").where("status", "==", "transit").get(), arrv = {};
+    const addD = (d, n) => new Date(Date.parse(d) + n * 86400000).toISOString().slice(0, 10);
+    os.forEach((d) => {
+      const o = d.data(), c = String(o.code || "").toUpperCase(), q = Number(o.qty) || 0; if (!products[c] || q <= 0) return;
+      const container = o.container === true || (o.container !== false && /コンテナ/.test(o.tracking || ""));
+      let eta = String(o.eta || "").slice(0, 10), est = false;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(eta)) { est = true; transitEst++; const base = /^\d{4}-\d{2}-\d{2}/.test(String(o.ship || "")) ? String(o.ship).slice(0, 10) : cfg.today; eta = addD(base, container ? cfg.containerDays : cfg.lclDays); }
+      if (eta < cfg.today) eta = cfg.today;
+      (arrv[c] ||= []).push({ qty: q, eta, container, est }); transitN++;
+    });
+    for (const [c, list] of Object.entries(arrv)) products[c] = { ...products[c], arrivals: list.sort((a, b) => a.eta.localeCompare(b.eta)), transit: Math.max(Number(products[c].transit) || 0, list.reduce((s, a) => s + a.qty, 0)) };
+  } catch (e) { console.error("[chat] 輸送中（お届け予定日）を読めません（続行・すぐ届く扱い）:", e.message); }
   // ランク（一元管理の春節試算と同じ考え方）: 予測販売（月の需要）の多い順に、累計 70% まで A、90% まで B、残り C
-  //   A … 余裕日数を多めに（cfg.rankAExtra 日）／ B … そのまま／ C … OCS を使わず混載便まで待つ
+  //   余裕日数は cfg.rankSafety（既定 A 5日・B 3日・C 1日）。C は OCS を使わず混載便まで待つ（cfg.rankNoOcs）
   { const list = Object.entries(products).filter(([c, p]) => /^ADS\d{3}/i.test(c) && !p.tepsDeleted && !p.hidden).map(([c, p]) => [c, Number(p.demand) || Number(p.monthly) || 0]).filter(([, d]) => d > 0).sort((a, b) => b[1] - a[1]);
     const tot = list.reduce((s, [, d]) => s + d, 0); let acc = 0;
     for (const [c, d] of list) { acc += d; products[c] = { ...products[c], rank: acc <= tot * 0.7 ? "A" : acc <= tot * 0.9 ? "B" : "C" }; }
     for (const c of Object.keys(products)) if (!products[c].rank) products[c] = { ...products[c], rank: "C" }; }
   // 呼び名の索引: 一元管理の品名 ＋ 原価シートの商品名 ＋ 辞書タブ（辞書が優先）
   const index = buildIndex(products, { ...cnames, ...(sh ? sh.aliases : {}) });
-  if (lead.lcl) cfg.lclDays = lead.lcl.p80 + cfg.lclWait;
-  if (lead.container) cfg.containerDays = lead.container.p80 + cfg.containerWait;
-  if (lead.ocs) cfg.ocsDays = lead.ocs.p80;
-  const basis = `推奨の基準: OCS ${lead.ocs ? lead.ocs.p80 + "日" : "-"}／混載便 ${lead.lcl ? `${lead.lcl.p80}日＋出荷待ち${cfg.lclWait}日` : cfg.lclDays + "日（仮）"}／コンテナ ${lead.container ? `${lead.container.p80}日＋出荷待ち${cfg.containerWait}日` : cfg.containerDays + "日（仮）"}（入力シートの直近180日・80%値）＋余裕${cfg.safetyDays}日（Aランクは＋${cfg.rankAExtra}日・CランクはOCSなし）`;
+  const basis = `推奨の基準: OCS ${lead.ocs ? lead.ocs.p80 + "日" : "-"}／混載便 ${lead.lcl ? `${lead.lcl.p80}日＋出荷待ち${cfg.lclWait}日` : cfg.lclDays + "日（仮）"}／コンテナ ${lead.container ? `${lead.container.p80}日＋出荷待ち${cfg.containerWait}日` : cfg.containerDays + "日（仮）"}（入力シートの直近180日・80%値）＋余裕 A ${cfg.rankSafety.A}日・B ${cfg.rankSafety.B}日・C ${cfg.rankSafety.C}日${cfg.rankNoOcs !== false ? "（C は OCS なし）" : ""}／輸送中はお届け予定日に在庫に入る`;
 
   // 1) 新しいメッセージ（前回の続きは message_id で判定）＋ 前回までの未判定（辞書が増えていれば拾える）
   const events = [], unknown = [], leadReplies = []; let fetched = 0, fresh = 0, failed = 0;
@@ -270,7 +289,7 @@ async function main() {
   { const on = new Set(rows.map((r) => r.key)); for (const k2 of Object.keys(state.seen || {})) if (!on.has(k2) && Date.parse(today) - Date.parse(state.seen[k2]) > 120 * 86400000) delete state.seen[k2]; }
 
   const count = {}; for (const r of rows) count[r.stage] = (count[r.stage] || 0) + 1;
-  const summary = `参考シート 輸送日数${Object.keys(lead).length ? "あり" : "なし"}・原価${Object.keys(costs).length ? Object.keys(costs).length + "品番" : "なし"}・コンテナ計算 ${sheetItems}行（品番不明 ${sheetUnknown.length}）・teps-2 事務所在庫 ${Object.values(groups).filter((g) => g === "事務所在庫").length}品・未着 FBA ${unarrivedFba}個・RSL ${unarrivedRsl}個（${unarrivedN}件） ／ メッセージ ${fetched}件（新規 ${fresh}）／ 報告 ${applied}件・納期 ${leadReplies.length}件 ／ エスプリム在庫 ${rows.length}件（${Object.entries(count).map(([k2, v]) => `${k2}${v}`).join("・")}・一元管理で出荷済み ${shippedOut}）／ 生産管理 ${prodRows.length}件 ／ 未判定 ${state.unknown.length + sheetUnknown.length}件 ／ 推奨 OCS ${rows.filter((r) => r.rec === "OCS").length}・混載便 ${rows.filter((r) => r.rec === "混載便").length}`;
+  const summary = `参考シート 輸送日数${Object.keys(lead).length ? "あり" : "なし"}・原価${Object.keys(costs).length ? Object.keys(costs).length + "品番" : "なし"}・コンテナ計算 ${sheetItems}行（品番不明 ${sheetUnknown.length}）・teps-2 事務所在庫 ${Object.values(groups).filter((g) => g === "事務所在庫").length}品・未着 FBA ${unarrivedFba}個・RSL ${unarrivedRsl}個（${unarrivedN}件）・輸送中 ${transitN}件（予定日なし ${transitEst}） ／ メッセージ ${fetched}件（新規 ${fresh}）／ 報告 ${applied}件・納期 ${leadReplies.length}件 ／ エスプリム在庫 ${rows.length}件（${Object.entries(count).map(([k2, v]) => `${k2}${v}`).join("・")}・一元管理で出荷済み ${shippedOut}）／ 生産管理 ${prodRows.length}件 ／ 未判定 ${state.unknown.length + sheetUnknown.length}件 ／ 推奨 OCS ${rows.filter((r) => r.rec === "OCS").length}・混載便 ${rows.filter((r) => r.rec === "混載便").length}`;
   if (DRY) { console.log(`[chat] ${summary}`); console.log("[chat] DRY-RUN のため書き込みなし"); return; }
 
   // 4) 書き出し・通知・状態の保存
@@ -279,7 +298,7 @@ async function main() {
   if (format) { state.formatVer = FORMAT_VER; state.formatSheet = cfg.sheetId; }
   // コンテナ計算アプリ用（esprim/stock・esprim/prod の2文書。アプリはこれを読むだけ）
   const clean = (o) => JSON.parse(JSON.stringify(o, (k, v) => (k.startsWith("_") || v === undefined ? undefined : v === Infinity ? null : v)));
-  await db.collection("esprim").doc("stock").set({ updatedAt: new Date(), basis, cfg: { lclDays: cfg.lclDays, containerDays: cfg.containerDays, safetyDays: cfg.safetyDays, rankAExtra: cfg.rankAExtra, ocsDays: cfg.ocsDays || null, containerCbm: cfg.containerCbm },
+  await db.collection("esprim").doc("stock").set({ updatedAt: new Date(), basis, cfg: { lclDays: cfg.lclDays, containerDays: cfg.containerDays, safetyDays: cfg.safetyDays, rankSafety: cfg.rankSafety, rankNoOcs: cfg.rankNoOcs !== false, ocsDays: cfg.ocsDays || null, containerCbm: cfg.containerCbm },
     lots: clean(rows.map((r) => ({ key: r.key, room: r.room, stage: r.stage, date: r.date, folder: r.folder, name: r.name, qty: r.remain || 0, boxes: r.boxes || 0, cbm: r.cbm || 0, perBox: r.perBox || 0, boxCbm: r.boxCbm,
       office: r.office, source: r.source, rec: r.rec, recSummary: r.recSummary, recDetail: r.recDetail, minDays: r.minDays, arrive: r.arrive, arriveDate: r.arriveDate, arriveBy: r.arriveBy, sheet: r.sheet, text: r.text, at: r.at, colors: r.colors }))) });
   await db.collection("esprim").doc("prod").set({ updatedAt: new Date(), rows: clean(prodRows) });
