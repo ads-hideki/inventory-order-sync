@@ -201,7 +201,9 @@ export function recommend(lot, products, cfg, perBox, cost, groups = {}) {
     const extra = (q, unit) => (q > 0 && unit > 0 && base > 0 && unit > base ? Math.round((unit - base) * q) : 0);
     const d = isFinite(days) ? Math.floor(days) : null;
     tot.ocs += ocsQty; tot.lcl += lclQty; tot.cont += contQty;
-    per.push({ code: it.code, vari: it.vari || "", remain: isFinite(cap) ? cap : null, ocs: ocsQty, lcl: lclQty, cont: contQty, days: isFinite(days) ? Math.floor(days) : null, office, gap });
+    // 根拠（アプリの「OCSにした根拠」用）: 在庫・未着・輸送中・別ロット・1日の販売・混載便／コンテナで届くまでの日数（余裕込み）
+    per.push({ code: it.code, vari: it.vari || "", remain: isFinite(cap) ? cap : null, ocs: ocsQty, lcl: lclQty, cont: contQty, days: isFinite(days) ? Math.floor(days) : null, office, gap,
+      stock, unarrived, transit, planned, daily: Math.round(daily * 10) / 10, lclTo, contTo });
     if (ocsQty > 0) rows.push({ code: it.code, vari: it.vari, mode: 2, qty: ocsQty, stock, unarrived, transit, planned, days: d, office, gap, extra: extra(ocsQty, cost && cost.ocs), noCost: !!cost && !(cost.ocs > 0) });
     if (lclQty > 0 && (!office || ocsQty > 0 || days < cfg.containerDays)) rows.push({ code: it.code, vari: it.vari, mode: 1, qty: lclQty, stock, unarrived, transit, planned, days: d, office, extra: office ? 0 : extra(lclQty, cost && cost.lcl) });
     if (ocsQty > 0) worst = 2; else if (lclQty > 0 && !office) worst = Math.max(worst, 1);
