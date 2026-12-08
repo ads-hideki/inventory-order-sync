@@ -186,7 +186,8 @@ export function recommend(lot, products, cfg, perBox, cost, groups = {}) {
     const unarrived = Math.max(0, Number(p.unarrived) || 0);
     const planned = Math.max(0, Number(p.planned) || 0);   // 同じ型番の別ロット（エスプリムにある古い分）で、もう OCS・混載便にした数
     const daily = (Number(p.demand) || Number(p.monthly) || 0) / 30;
-    const box = (q) => (perBox > 0 ? Math.ceil(q / perBox) * perBox : q);
+    // 箱単位にする: 端数が1箱の半分を超えたら1箱足し、半分以下なら切り捨てる（例: 1箱45個で 不足2個 → 0個、不足50個 → 45個、不足70個 → 90個）
+    const box = (q) => { if (!(perBox > 0)) return q; const full = Math.floor(q / perBox), rest = q - full * perBox; return (full + (rest > perBox / 2 ? 1 : 0)) * perBox; };
     // ランク別の余裕日数（settings/chatSync.rankSafety。既定 A 5日・B 3日・C 1日）。C は OCS を使わず混載便まで待つ（rankNoOcs）
     const rank = p.rank || "", RS = { A: 5, B: 3, C: 1, ...(cfg.rankSafety || {}) };
     const safe = rank && RS[rank] != null ? Number(RS[rank]) || 0 : Number(cfg.safetyDays) || 0, lclTo = cfg.lclDays + safe, contTo = cfg.containerDays + safe;
@@ -209,7 +210,7 @@ export function recommend(lot, products, cfg, perBox, cost, groups = {}) {
     let ocsQty = 0, lclQty = 0;
     const need = Math.ceil(sumShort(s1.short, ocsAt, lclTo));                               // OCS が届いてから混載便が届くまでの不足（輸送中が届く分は差し引き済み）
     const cWait = noOcs ? s1.short.slice(0, cfg.lclDays).filter((x) => x > 0).length : 0;    // C: 混載便を待つ間に欠品しそうな日数
-    if (need > 0 && !noOcs) ocsQty = Math.min(box(need), cap);
+    if (need > 0 && !noOcs) ocsQty = Math.min(box(need), cap);   // 半分以下の端数は切り捨て（0 になれば OCS なし。その分は混載便の計算に回る）
     if (office) lclQty = isFinite(cap) ? Math.max(0, cap - ocsQty) : 0;                    // 事務所在庫は残りを全部 混載便
     else { const n2 = daily > 0 ? Math.ceil(sumShort(sim(ocsQty, ocsAt).short, lclTo, contTo)) : 0; if (n2 > 0) lclQty = Math.min(box(n2), cap - ocsQty); }
     const contQty = office || !isFinite(cap) ? 0 : Math.max(0, cap - ocsQty - lclQty);
