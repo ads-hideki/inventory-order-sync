@@ -181,7 +181,7 @@ export function recommend(lot, products, cfg, perBox, cost, groups = {}) {
     const p = products[it.code]; if (!p) continue;
     const office = groups[it.code] === "事務所在庫"; items++; if (office) offices++;
     // 在庫がマイナスの倉庫（事務所在庫の引き当て超過など）は 0 として数える（マイナスのまま足すと日数がマイナスになり OCS が膨らむ）
-    //   未着（unarrived）= UF出荷依頼で UF から FBA・RSL へ送って、まだ着いていない分（一元管理の rp_inbound）。週2回の出荷で UF 在庫が大きく減っても、ここで足し戻す
+    //   未着（unarrived）= 国内の倉庫から FBA・RSL へ送って、まだ在庫になっていない分（FBA は teps-2 の FBA納品リードタイム、RSL は一元管理の UF出荷依頼）。出荷で UF・事務所の在庫が大きく減っても、ここで足し戻す
     const stock = ["office", "warehouse", "fba", "rsl"].reduce((s, k) => s + Math.max(0, Number(p[k]) || 0), 0), transit = Math.max(0, Number(p.transit) || 0);
     const unarrived = Math.max(0, Number(p.unarrived) || 0);
     const planned = Math.max(0, Number(p.planned) || 0);   // 同じ型番の別ロット（エスプリムにある古い分）で、もう OCS・混載便にした数
