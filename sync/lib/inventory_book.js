@@ -3,16 +3,56 @@
 //   ・画面（発注履歴の「📒 月末棚卸表」）がこれを読んで Excel にする。記録した数字は後から変わらない
 //   ・12 ヶ月分を残す（それより古い月は消す）
 //   ・載せる商品 = 画面に出している商品＋手動追加の商品＋非表示でも在庫か輸送中がある商品。
-//     settings/inventoryBook.excludeFolders（既定 ["060"]＝組み合わせ商品）の品番は載せない
+//     settings/inventoryBook.excludeFolders（既定 060＝組み合わせ商品、201〜204）の品番は載せない
 //   ・区分 = teps-2 の商品マスタのグループ。「UF在庫」は上段、それ以外（事務所在庫・その他在庫）は下段「事務所」
 //   ・在庫 = FBA / RSL / UF / 事務所 / 輸送中（生産中は含めない）。レート = settings/fx（毎朝 9:00 の TTM。1 日 8:30 時点では月末日の朝の値）
+//     settings/inventoryBook.excludeCodes（既定 ADS044LA〜LE）の型番も載せない（2026-12-09 櫻井さん指示）
 //   ・棚卸単価 = システムの単価（その商品の品番の発注テンプレートの単価）。
 //       二重登録の商品（その品番に発注書のひな形が 2 つ以上あり、同じ型番の単価が違う。例: 081）は、
-//       商品マスタで選んだひな形の単価（settings/borders[code].invTpl = po:品番:ひな形のキー）。未選択なら発注テンプレートの単価（備考に出す）
-//       システムに単価が無い商品は settings/inventoryBook.prices（2026年10月末の棚卸表の単価）で補い、備考に出す。それも無ければ「単価未登録」
+//       **円に直して安い方を毎月使う（固定。2026-12-09 櫻井さん指示）**。商品マスタの選択（invTpl）は使わなくなった
+//       システムに単価が無い商品は settings/inventoryBook.prices（2026年10月末の棚卸表の単価）で補い、備考に出す。
+//       それも無ければ **同じ品番の単価を使う**（アルファベット違いは同じ単価。2026-12-09 櫻井さん指示）:
+//         旧色（Z 付き。ADS042ZD → ADS042D）は元の型番の単価 → 同じ品番の単価が 1 種類ならそれ → 複数ある時は決められないので「単価未登録」
 //   ・取り直し: node sync.js --inventory-book=YYYY-MM（その時点の在庫で上書きする。1 日の同期が失敗した時だけ使う）
 const KEEP_MONTHS = 12;
-const DEFAULT_EXCLUDE = ["060"];
+const DEFAULT_EXCLUDE = ["060", "201", "202", "203", "204"];   // 060=組み合わせ商品。201〜204 は 2026-12-09 櫻井さん指示で除外
+const DEFAULT_EXCLUDE_CODES = ["ADS044LA", "ADS044LB", "ADS044LC", "ADS044LD", "ADS044LE"];
+
+// 棚卸単価を決める関数を作る。tplDocs = templates の文書 [{id, data}]、acc = settings/inventoryBook.prices、fx = {RMB, USD}（円換算。安い方の比較用）
+export function makePricer(tplDocs, acc, fx) {
+  const n = (v) => Number(v) || 0;
+  const yen = (x) => x.p * (/USD|\$/i.test(x.cur) ? n(fx && fx.USD) || 150 : /円|JPY/i.test(x.cur) ? 1 : n(fx && fx.RMB) || 21);
+  // base = その商品の品番の発注テンプレートの単価（システムの単価）。cand = その品番の発注書ひな形ごとの単価 {型番: [{id: po:品番:キー, p, cur}]}
+  //   ほかの品番のテンプレートに載っている分は見ない（044 の型番が 045 のテンプレートにも載っているが、二重登録ではない）
+  const base = {}, cand = {};
+  for (const d of tplDocs) {
+    const t = d.data, own = (c) => ((c || "").match(/ADS(\d{3})/i) || [])[1] === d.id;
+    for (const it of t.items || []) if (it && own(it.code) && Number(it.price) > 0) base[it.code] = { p: Number(it.price), cur: t.cur || "" };
+    const pos = Array.isArray(t.poTpls) && t.poTpls.length ? t.poTpls : t.poTpl && t.poTpl.name ? [{ key: "", ...t.poTpl }] : [];
+    for (const x of pos) for (const [c, p] of Object.entries(x.prices || {})) if (own(c) && Number(p) > 0) (cand[c] = cand[c] || []).push({ id: `po:${d.id}:${x.key || ""}`, p: Number(p), cur: x.cur || t.cur || "" });
+  }
+  const own1 = (c) => {
+    const cs = cand[c] || [], dup = new Set(cs.map((x) => x.p + "|" + x.cur)).size > 1;
+    if (dup) { const lo = cs.slice().sort((a, b) => yen(a) - yen(b))[0]; return { p: lo.p, cur: lo.cur, b: "ひな形が複数で単価が違う（安い方を採用）" }; }
+    const hit = base[c] || cs[0];
+    if (hit) return { p: hit.p, cur: hit.cur, b: "" };
+    const a = acc && acc[c] && n(acc[c].p) > 0 ? acc[c] : null;
+    return a ? { p: n(a.p), cur: a.cur || "", b: "システムに単価なし（10月末の棚卸表の単価）" } : null;
+  };
+  // 同じ品番の単価（自分の単価が無い時）
+  const known = () => [...new Set([...Object.keys(base), ...Object.keys(cand), ...Object.keys(acc || {})])];
+  let byFolder = null;
+  return (c) => {
+    const me = own1(c); if (me) return me;
+    const f = (c.match(/ADS(\d{3})/i) || [])[1]; if (!f) return { p: 0, cur: "", b: "単価未登録" };
+    const z = c.match(/^(ADS\d{3})Z([A-Z])/i);   // 旧色: ADS042ZD → ADS042D
+    if (z) { const o = own1((z[1] + z[2]).toUpperCase()); if (o) return { p: o.p, cur: o.cur, b: `同じ品番の単価（${(z[1] + z[2]).toUpperCase()}）` }; }
+    if (!byFolder) { byFolder = {}; for (const k of known()) { const kf = (k.match(/ADS(\d{3})/i) || [])[1], o = kf && own1(k); if (o) (byFolder[kf] = byFolder[kf] || []).push(o); } }
+    const sib = byFolder[f] || [], kinds = [...new Set(sib.map((x) => x.p + "|" + x.cur))];
+    if (kinds.length === 1) return { p: sib[0].p, cur: sib[0].cur, b: "同じ品番の単価" };
+    return { p: 0, cur: "", b: kinds.length ? "単価未登録（同じ品番に単価が複数あり決められない）" : "単価未登録" };
+  };
+}
 
 const pad = (n) => String(n).padStart(2, "0");
 const ym = (d) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
@@ -29,24 +69,10 @@ export async function recordInventoryBook(db, { products, groups, policy, snap, 
   const n = (v) => Number(v) || 0;
   const acc = cfg.prices || {};
   const exclude = new Set(Array.isArray(cfg.excludeFolders) ? cfg.excludeFolders : DEFAULT_EXCLUDE);
-  // base = その商品の品番の発注テンプレートの単価（システムの単価）。cand = その品番の発注書ひな形ごとの単価 {型番: [{id: po:品番:キー, p, cur}]}
-  //   ほかの品番のテンプレートに載っている分は見ない（044 の型番が 045 のテンプレートにも載っているが、二重登録ではない）
-  const base = {}, cand = {};
-  (await db.collection("templates").get()).forEach((d) => {
-    const t = d.data(), own = (c) => ((c || "").match(/ADS(\d{3})/i) || [])[1] === d.id;
-    for (const it of t.items || []) if (it && own(it.code) && Number(it.price) > 0) base[it.code] = { p: Number(it.price), cur: t.cur || "" };
-    const pos = Array.isArray(t.poTpls) && t.poTpls.length ? t.poTpls : t.poTpl && t.poTpl.name ? [{ key: "", ...t.poTpl }] : [];
-    for (const x of pos) for (const [c, p] of Object.entries(x.prices || {})) if (own(c) && Number(p) > 0) (cand[c] = cand[c] || []).push({ id: `po:${d.id}:${x.key || ""}`, p: Number(p), cur: x.cur || t.cur || "" });
-  });
-  // 棚卸単価を決める: 二重登録（ひな形が複数で単価が違う）で商品マスタの選択があればそれ → 発注テンプレートの単価 → ひな形の単価 → 10月末の棚卸表 → 未登録
-  const priceOf = (c) => {
-    const cs = cand[c] || [], dup = new Set(cs.map((x) => x.p + "|" + x.cur)).size > 1, sel = (policy[c] && policy[c].invTpl) || "";
-    const picked = dup ? cs.find((x) => x.id === sel) : null, hit = picked || base[c] || cs[0];
-    if (hit) return { p: hit.p, cur: hit.cur, b: dup ? (picked ? "単価は商品マスタで選択" : "ひな形が複数で単価が違う（商品マスタで未選択）") : "" };
-    const a = acc[c] && n(acc[c].p) > 0 ? acc[c] : null;
-    return a ? { p: n(a.p), cur: a.cur || "", b: "システムに単価なし（10月末の棚卸表の単価）" } : { p: 0, cur: "", b: "単価未登録" };
-  };
+  const excludeCodes = new Set(Array.isArray(cfg.excludeCodes) ? cfg.excludeCodes : DEFAULT_EXCLUDE_CODES);
   const fx = (await db.collection("settings").doc("fx").get()).data() || {};
+  // 棚卸単価を決める: 二重登録（ひな形が複数で単価が違う）は安い方 → 発注テンプレートの単価 → ひな形の単価 → 10月末の棚卸表 → 同じ品番の単価 → 未登録
+  const priceOf = makePricer((await db.collection("templates").get()).docs.map((d) => ({ id: d.id, data: d.data() })), acc, fx);
 
   const list = products.map((p) => ({ ...p }));
   const have = new Set(list.map((p) => p.code));
@@ -54,7 +80,7 @@ export async function recordInventoryBook(db, { products, groups, policy, snap, 
   const rows = [];
   for (const p of list) {
     const c = p.code, f = (c.match(/ADS(\d{3})/i) || [])[1] || "";
-    if (!f || exclude.has(f)) continue;
+    if (!f || exclude.has(f) || excludeCodes.has(c)) continue;
     const qty = n(p.fba) + n(p.rsl) + n(p.warehouse) + n(p.office) + n(p.transit);
     if (policy[c] && policy[c].hidden === true && qty === 0) continue;   // 非表示で在庫も無い商品は載せない
     const pr = priceOf(c);
