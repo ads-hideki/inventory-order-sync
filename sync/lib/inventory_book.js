@@ -16,7 +16,7 @@
 //   ・取り直し: node sync.js --inventory-book=YYYY-MM（その時点の在庫で上書きする。1 日の同期が失敗した時だけ使う）
 const KEEP_MONTHS = 12;
 const DEFAULT_EXCLUDE = ["060", "201", "202", "203", "204"];   // 060=組み合わせ商品。201〜204 は 2026-12-09 櫻井さん指示で除外
-const DEFAULT_EXCLUDE_CODES = ["ADS044LA", "ADS044LB", "ADS044LC", "ADS044LD", "ADS044LE", "ADS059G", "ADS059H"];   // 059G・H = 4個入り×2 で売るので在庫を持たない（2026-12-09）
+const DEFAULT_EXCLUDE_CODES = ["ADS044LA", "ADS044LB", "ADS044LC", "ADS044LD", "ADS044LE", "ADS059G", "ADS059H", "ADS088A_1"];   // 059G・H = 4個入り×2 で売るので在庫を持たない（2026-12-09）
 
 // 棚卸単価を決める関数を作る。tplDocs = templates の文書 [{id, data}]、acc = settings/inventoryBook.prices、fx = {RMB, USD}（円換算。安い方の比較用）
 export function makePricer(tplDocs, acc, fx) {
