@@ -19,7 +19,8 @@ const DEFAULT_EXCLUDE = ["060", "201", "202", "203", "204"];   // 060=組み合�
 const DEFAULT_EXCLUDE_CODES = ["ADS044LA", "ADS044LB", "ADS044LC", "ADS044LD", "ADS044LE", "ADS059G", "ADS059H", "ADS088A_1"];   // 059G・H = 4個入り×2 で売るので在庫を持たない（2026-12-09）
 
 // 棚卸単価を決める関数を作る。tplDocs = templates の文書 [{id, data}]、acc = settings/inventoryBook.prices、fx = {RMB, USD}（円換算。安い方の比較用）
-export function makePricer(tplDocs, acc, fx) {
+//   fixed = settings/inventoryBook.fixedPrices {型番: {p, cur}}。あればそれを最優先で使う（棚卸表だけの固定単価。発注書の単価は変えない。例: 066 = 220円・280円。2026-12-10 櫻井さん指示）
+export function makePricer(tplDocs, acc, fx, fixed) {
   const n = (v) => Number(v) || 0;
   const yen = (x) => x.p * (/USD|\$/i.test(x.cur) ? n(fx && fx.USD) || 150 : /円|JPY/i.test(x.cur) ? 1 : n(fx && fx.RMB) || 21);
   // base = その商品の品番の発注テンプレートの単価（システムの単価）。cand = その品番の発注書ひな形ごとの単価 {型番: [{id: po:品番:キー, p, cur}]}
@@ -43,6 +44,8 @@ export function makePricer(tplDocs, acc, fx) {
   const known = () => [...new Set([...Object.keys(base), ...Object.keys(cand), ...Object.keys(acc || {})])];
   let byFolder = null;
   return (c) => {
+    const fxd = fixed && fixed[c] && n(fixed[c].p) > 0 ? fixed[c] : null;
+    if (fxd) return { p: n(fxd.p), cur: fxd.cur || "円", b: "棚卸単価を固定" };
     const me = own1(c); if (me) return me;
     const f = (c.match(/ADS(\d{3})/i) || [])[1]; if (!f) return { p: 0, cur: "", b: "単価未登録" };
     const z = c.match(/^(ADS\d{3})Z([A-Z])/i);   // 旧色: ADS042ZD → ADS042D
@@ -72,7 +75,7 @@ export async function recordInventoryBook(db, { products, groups, policy, snap, 
   const excludeCodes = new Set(Array.isArray(cfg.excludeCodes) ? cfg.excludeCodes : DEFAULT_EXCLUDE_CODES);
   const fx = (await db.collection("settings").doc("fx").get()).data() || {};
   // 棚卸単価を決める: 二重登録（ひな形が複数で単価が違う）は安い方 → 発注テンプレートの単価 → ひな形の単価 → 10月末の棚卸表 → 同じ品番の単価 → 未登録
-  const priceOf = makePricer((await db.collection("templates").get()).docs.map((d) => ({ id: d.id, data: d.data() })), acc, fx);
+  const priceOf = makePricer((await db.collection("templates").get()).docs.map((d) => ({ id: d.id, data: d.data() })), acc, fx, cfg.fixedPrices);
 
   const list = products.map((p) => ({ ...p }));
   const have = new Set(list.map((p) => p.code));
