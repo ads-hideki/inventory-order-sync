@@ -19,7 +19,8 @@ const DEFAULT_EXCLUDE = ["060", "201", "202", "203", "204"];   // 060=組み合�
 const DEFAULT_EXCLUDE_CODES = ["ADS044LA", "ADS044LB", "ADS044LC", "ADS044LD", "ADS044LE", "ADS059G", "ADS059H", "ADS088A_1"];   // 059G・H = 4個入り×2 で売るので在庫を持たない（2026-12-09）
 
 // 棚卸単価を決める関数を作る。tplDocs = templates の文書 [{id, data}]、acc = settings/inventoryBook.prices、fx = {RMB, USD}（円換算。安い方の比較用）
-//   fixed = settings/inventoryBook.fixedPrices {型番: {p, cur}}。あればそれを最優先で使う（棚卸表だけの固定単価。発注書の単価は変えない。例: 066 = 220円・280円。2026-12-10 櫻井さん指示）
+//   fixed = settings/inventoryBook.fixedPrices {型番: {p, cur}}。あれば「単価/円」の列をその値に固定する（行の y）。
+//     「単価/元USD」の列はふつうどおり発注テンプレートの単価を出す（完成版と同じ見え方。例: 066A = 単価 213円・単価/円 220円。2026-12-10 櫻井さん指示）
 export function makePricer(tplDocs, acc, fx, fixed) {
   const n = (v) => Number(v) || 0;
   const yen = (x) => x.p * (/USD|\$/i.test(x.cur) ? n(fx && fx.USD) || 150 : /円|JPY/i.test(x.cur) ? 1 : n(fx && fx.RMB) || 21);
@@ -45,7 +46,7 @@ export function makePricer(tplDocs, acc, fx, fixed) {
   let byFolder = null;
   return (c) => {
     const fxd = fixed && fixed[c] && n(fixed[c].p) > 0 ? fixed[c] : null;
-    if (fxd) return { p: n(fxd.p), cur: fxd.cur || "円", b: "棚卸単価を固定" };
+    if (fxd) { const o = own1(c); return o ? { p: o.p, cur: o.cur, b: "単価/円を固定", y: n(fxd.p) } : { p: n(fxd.p), cur: fxd.cur || "円", b: "単価/円を固定", y: n(fxd.p) }; }
     const me = own1(c); if (me) return me;
     const f = (c.match(/ADS(\d{3})/i) || [])[1]; if (!f) return { p: 0, cur: "", b: "単価未登録" };
     const z = c.match(/^(ADS\d{3})Z([A-Z])/i);   // 旧色: ADS042ZD → ADS042D
@@ -88,7 +89,7 @@ export async function recordInventoryBook(db, { products, groups, policy, snap, 
     if (policy[c] && policy[c].hidden === true && qty === 0) continue;   // 非表示で在庫も無い商品は載せない
     const pr = priceOf(c);
     rows.push({ c, n: p.name || "", v: p.vari || "", fba: n(p.fba), rsl: n(p.rsl), uf: n(p.warehouse), of: n(p.office), tr: n(p.transit),
-      p: pr.p, cur: pr.cur, b: pr.b, s: (groups && groups[c] ? groups[c] : "UF在庫") === "UF在庫" ? 0 : 1 });
+      p: pr.p, cur: pr.cur, b: pr.b, ...(pr.y ? { y: pr.y } : {}), s: (groups && groups[c] ? groups[c] : "UF在庫") === "UF在庫" ? 0 : 1 });
   }
   rows.sort((a, b) => a.s - b.s || (a.c < b.c ? -1 : 1));
   const [y, m] = month.split("-").map(Number);
