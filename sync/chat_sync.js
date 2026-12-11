@@ -23,7 +23,7 @@
 // 使い方: node chat_sync.js [--dry-run] [--format]
 //         node chat_sync.js --setup --sheet=<スプレッドシートID> --rooms=<ルームID>:<担当>,… / --refs=here / --notify=<ルームID>
 import { fetchMessages, postMessage, newerId } from "./lib/chatwork.js";
-import { parseMessage, buildIndex, buildLots, resolveLot, recommend, leadTimes, costTable, costNames, AT_ESPRIM } from "./lib/esprim.js";
+import { parseMessage, buildIndex, buildLots, resolveLot, recommend, leadTimes, costTable, costNames, AT_ESPRIM, cleanBody, findProducts } from "./lib/esprim.js";
 import { openSheet, writeSheet, FORMAT_VER } from "./lib/esprim_sheet.js";
 import { parseContainerTab } from "./lib/container_sheet.js";
 import { fetchGroups } from "./lib/teps_groups.js";
@@ -146,12 +146,14 @@ async function main() {
 
   // 1) 新しいメッセージ（前回の続きは message_id で判定）＋ 前回までの未判定（辞書が増えていれば拾える）
   const events = [], unknown = [], leadReplies = []; let fetched = 0, fresh = 0, failed = 0;
+  const recentMsgs = [];   // 「品番で相談」タブの「チャットの新着」用（直近7日・品番の出てくるメッセージ）
   const take = (r, room) => { for (const e of r.events) events.push({ ...e, room }); for (const u of r.unknown) unknown.push({ ...u, room }); for (const l of r.leads || []) leadReplies.push(l); };
   for (const u of state.unknown) if (Date.now() / 1000 - u.time < 30 * 86400) take(parseMessage({ id: u.msgId, time: u.time, who: u.who, body: u.text }, index), u.room);
   for (const room of cfg.rooms) {
     try {
       const list = await fetchMessages(token, room.id); fetched += list.length;
       let last = state.last[room.id] || "0";
+      for (const m of list) if (Date.now() / 1000 - m.time < 7 * 86400) recentMsgs.push({ m, room: room.label || "" });
       for (const m of list) {
         if (!newerId(m.id, state.last[room.id])) continue;
         fresh++; take(parseMessage(m, index), room.label || ""); if (newerId(m.id, last)) last = m.id;
@@ -315,7 +317,15 @@ async function main() {
       codes[c] = { n: p.name || "", v: p.vari || "", f, rk: p.rank || "", g: groups[c] || "", o: Math.max(0, +p.office || 0), u: Math.max(0, +p.warehouse || 0), fba: Math.max(0, +p.fba || 0), rsl: Math.max(0, +p.rsl || 0),
         un: +p.unarrived || 0, tr: +p.transit || 0, arr: (p.arrivals || []).slice(0, 8), d: +p.demand || 0, m: +p.monthly || 0, f15: +p.first15 || 0, l15: +p.last15 || 0, pr: +p.prod || 0, esp: esp[c] || [], pl: (prodL[c] || []).slice(0, 6) };
     }
-    await db.collection("esprim").doc("codes").set({ updatedAt: new Date(), today: cfg.today,
+    // チャットの新着（直近7日）で品番が出てくるもの。アプリで押すとその品番の相談を開く
+    const inbox = [];
+    for (const { m, room } of recentMsgs) {
+      const body = cleanBody(m.body), found = [];
+      for (const line of body.split(/\n/)) { const r = findProducts(line, index); for (const p of (r && r.list) || []) if (!found.some((x) => x.folder === p.folder && x.code === p.code)) found.push({ folder: p.folder, code: p.code || "" }); }
+      if (found.length) inbox.push({ id: m.id, time: m.time, room, who: m.who || "", text: body.replace(/\s+/g, " ").slice(0, 240), items: found.slice(0, 8) });
+    }
+    inbox.sort((a, b) => b.time - a.time);
+    await db.collection("esprim").doc("codes").set({ updatedAt: new Date(), today: cfg.today, inbox: clean(inbox.slice(0, 60)),
       cfg: { ocsDays: cfg.ocsDays || 6, lclDays: cfg.lclDays, containerDays: cfg.containerDays, rankSafety: cfg.rankSafety, rankNoOcs: cfg.rankNoOcs !== false }, codes: clean(codes), folders: clean(folders) });
   }
   const alerts = rows.filter((r) => r._new && r._rec && r._rec.mode > 0);
