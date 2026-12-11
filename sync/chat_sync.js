@@ -7,7 +7,7 @@
 //      teps-2 のグループが「事務所在庫」の商品はコンテナを使わない（混載便か OCS）。OCS の行き先はいつも事務所
 //      タブ「生産管理」    = 一元管理の生産中のうち、まだエスプリムに無いもの。到着予定（チャットの到着予定 → 納期の回答 → リードタイム目安）
 //   5) 設定があれば、新しく到着した低在庫の商品を Chatwork に通知する
-//   6) コンテナ計算アプリ（esprim-container）用に Firestore esprim/stock・esprim/prod を書く（書き込み2件）
+//   6) コンテナ計算アプリ（esprim-container）用に Firestore esprim/stock・esprim/prod・esprim/codes を書く（書き込み3件）
 //   ※ チャットの本文・品番・数量は実行ログに出さない（このリポジトリは公開で、実行ログは誰でも見られる）。ログは件数だけ
 //   ※ Firestore の読み書きは 1 回あたり 読み取り約6〜10件・書き込み1件（まとめ文書 cache/* を使う）
 // 設定: Firestore settings/chatSync（公開リポジトリにルームID・シートIDを書かないため）
@@ -302,6 +302,22 @@ async function main() {
     lots: clean(rows.map((r) => ({ key: r.key, room: r.room, stage: r.stage, date: r.date, folder: r.folder, name: r.name, qty: r.remain || 0, boxes: r.boxes || 0, cbm: r.cbm || 0, perBox: r.perBox || 0, boxCbm: r.boxCbm,
       office: r.office, source: r.source, rec: r.rec, recSummary: r.recSummary, recDetail: r.recDetail, minDays: r.minDays, arrive: r.arrive, arriveDate: r.arriveDate, arriveBy: r.arriveBy, sheet: r.sheet, text: r.text, at: r.at, colors: r.colors }))) });
   await db.collection("esprim").doc("prod").set({ updatedAt: new Date(), rows: clean(prodRows) });
+  // 「品番で相談」タブ用: 全品番の在庫・売れ方・輸送中（届く日）・生産中・エスプリムにある数・ランク・送料・価格（esprim/codes の1文書）
+  {
+    const esp = {}, prodL = {};
+    for (const r of rows) for (const c of r.colors || []) if (c.code) (esp[c.code] ||= []).push({ st: r.stage, q: c.remain ?? null, at: r.arriveDate || "", k: r.key });
+    const prodEta = Object.fromEntries(prodRows.map((r) => [r.key, r.eta || ""]));
+    for (const lot of Object.values(lots)) { if (!(lot.key in prodEta)) continue; for (const i of lot.items) if (i.remain > 0) (prodL[i.code] ||= []).push({ q: i.remain, eta: prodEta[lot.key], date: lot.date }); }
+    const codes = {}, folders = {};
+    for (const [c, p] of Object.entries(products)) {
+      if (!/^ADS\d{3}/i.test(c) || p.tepsDeleted || p.hidden) continue;
+      const f = c.slice(3, 6); if (costs[f] && !folders[f]) folders[f] = costs[f];
+      codes[c] = { n: p.name || "", v: p.vari || "", f, rk: p.rank || "", g: groups[c] || "", o: Math.max(0, +p.office || 0), u: Math.max(0, +p.warehouse || 0), fba: Math.max(0, +p.fba || 0), rsl: Math.max(0, +p.rsl || 0),
+        un: +p.unarrived || 0, tr: +p.transit || 0, arr: (p.arrivals || []).slice(0, 8), d: +p.demand || 0, m: +p.monthly || 0, f15: +p.first15 || 0, l15: +p.last15 || 0, pr: +p.prod || 0, esp: esp[c] || [], pl: (prodL[c] || []).slice(0, 6) };
+    }
+    await db.collection("esprim").doc("codes").set({ updatedAt: new Date(), today: cfg.today,
+      cfg: { ocsDays: cfg.ocsDays || 6, lclDays: cfg.lclDays, containerDays: cfg.containerDays, rankSafety: cfg.rankSafety, rankNoOcs: cfg.rankNoOcs !== false }, codes: clean(codes), folders: clean(folders) });
+  }
   const alerts = rows.filter((r) => r._new && r._rec && r._rec.mode > 0);
   let notified = 0;
   if (cfg.notifyRoomId && alerts.length) {

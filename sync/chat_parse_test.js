@@ -101,7 +101,7 @@ const lt = leadTimes([...Array(10)].map((_, i) => L("海源", "2026/10/01", `202
 assert.deepEqual(lt, { ocs: { p80: 5, n: 5 }, lcl: { p80: 17, n: 10 } });
 const C = (code, c40, lcl, ocs, w) => { const r = Array(23).fill(""); r[0] = code; r[11] = c40; r[12] = lcl; r[13] = ocs; r[22] = w; return r; };
 const ct = costTable([C("ADS002-M", "17 ", "22 ", "", "70 "), C("ADS002-L", "20", "27", "", "60"), C("ADS007", "ー", "66", "127", "45"), ["型番"]]);
-assert.deepEqual(ct["002"], { cont20: 0, cont40: 17, lcl: 22, ocs: 0, perBox: 60 }); assert.equal(ct["007"].ocs, 127);
+assert.deepEqual(ct["002"], { cont20: 0, cont40: 17, lcl: 22, ocs: 0, perBox: 60, cost2: 0, amazon: 0, rakuten: 0, intl: 0 }); assert.equal(ct["007"].ocs, 127);
 const rec2 = recommend(lots["2026-10-01|090"], products, { lclDays: 20, containerDays: 40 }, 120, { cont40: 10, lcl: 30, ocs: 0 });
 assert.match(rec2.detail, /OCS料金未登録/); assert.match(rec2.detail, /混載→UF ライトグレージュ×イエロー 180個.*コンテナ比 \+¥3,600/);
 

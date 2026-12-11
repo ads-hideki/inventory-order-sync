@@ -280,7 +280,8 @@ export function costTable(costRows) {
   const out = {};
   for (const r of costRows || []) {
     const m = String(r[0] || "").match(/^ADS(\d{3})/i); if (!m) continue;
-    const x = { cont20: num(r[10]), cont40: num(r[11]), lcl: num(r[12]), ocs: num(r[13]), perBox: num(r[22]) };
+    // 送料（1個あたり）: K=20ft・L=40ft・M=混載便・N=OCS ／ T=原価計②（送料・関税・検品・国内送料・倉庫代こみ）／ U=Amazon販売価格・V=楽天販売価格 ／ W=国際入数
+    const x = { cont20: num(r[10]), cont40: num(r[11]), lcl: num(r[12]), ocs: num(r[13]), perBox: num(r[22]), cost2: num(r[19]), amazon: num(r[20]), rakuten: num(r[21]), intl: num(r[9]) };
     const o = out[m[1]];
     if (!o) out[m[1]] = x;   // サイズ違い（ADS002-M／-L）は1つ目を使い、入数は小さい方（箱数を少なく見積もらないため）
     else if (x.perBox > 0 && (!o.perBox || x.perBox < o.perBox)) o.perBox = x.perBox;
