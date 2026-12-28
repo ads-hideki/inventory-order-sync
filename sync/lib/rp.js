@@ -151,8 +151,8 @@ export function calcBL(r, cfg, ctx = {}) {
 
 // teps-2 が BL そのものを公開するようになったら、それを使う（teps-2 側の式が変わっても自動で追随する）
 //   置き場所: sale_stats/bl_values = { updated_at: ISO文字列, skus: { SKU: { f: FBA BL, r: RSL BL } } }
-//   無い・古い（PUBLISHED_BL_MAX_HOURS 時間以上前）・その SKU が載っていない時は、上の式で計算する
-const PUBLISHED_BL_MAX_HOURS = 6;
+//   無い・古い（7時間以上前）・その SKU が載っていない時は、上の式で計算する
+const PUBLISHED_BL_MAX_HOURS = 7;   // teps-2 の同期の最長間隔は 6 時間（0時→6時）。少し余裕を持たせる
 const win4 = (d) => (d ? { saleDays: Number(d.sale_days_in_window) || 0, saleDaysFirst15: Number(d.sale_days_first15) || 0, saleDaysLast15: Number(d.sale_days_last15) || 0, windowDays: Number(d.window_days) || 30 } : null);
 
 // teps-2 から「UF在庫」グループの商品を集める → { rows: {code: {...}}, info }
