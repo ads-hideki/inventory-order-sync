@@ -6,12 +6,18 @@
 //       ・セールプリセット（fba_preset・presets[種別].fba_mult / rsl_mult・除外/対象品番・品番別の実績倍率 sale_stats/_summary・上限 fba_mult_max）
 //       ・セール日を除いた通常日平均 × 30日への換算（fba_exclude_sale_days。ec_sales/amazon の sale_days_* と qty_sale*）
 //       ・トレンドの加味は 30日売上金額が trend_min_revenue 以上の SKU だけ・指数 1.0 超の分・上限 trend_max_mult
+//     2026-12-28: teps-2 の 12/21〜12/23 の変更に追随した
+//       ・商品ランク別の率（rank_enabled。A/B/C。ランクは teps-2 の同期が判定した sale_stats/bl_rank を読み、無い SKU だけ境目そのままで判定）
+//       ・トレンドで上乗せした BL の上限（bl_cap_mult。いまのペース = 後半15日×2 の BL × 倍率まで）
+//       ・セール倍率を掛けたあとの率の上限（sale_rate_max。既定 100%）
+//       ・RSL もセール日を除く設定（rsl_exclude_sale_days。既定 OFF）・RSL の「セール前」モードの廃止
+//     teps-2 が BL そのものを sale_stats/bl_values に書くようになったら、それを優先して使う（下の PUBLISHED_BL。今後 teps-2 の式が変わっても自動で追随するため）
 //   ・出荷数の計算（calcRequest / allocate）は画面（public/replenish.js）にも同じものがある
 import { tepsGetDoc, tepsList, upperIndex } from "./teps.js";
 
 // teps-2 useFirestoreData.ts の mergeSales と同じ（前半/後半15日も合算する版）
 function mergeSales(obj, idx, keys) {
-  const out = { qty: 0, qty_first15: 0, qty_last15: 0, revenue: 0, hit: false }; if (!obj) return out;
+  const out = { qty: 0, qty_first15: 0, qty_last15: 0, revenue: 0, qty_sale: 0, qty_sale_first15: 0, qty_sale_last15: 0, hit: false }; if (!obj) return out;
   const seen = new Set();
   for (const key of keys) {
     const k = String(key || "").trim(); if (!k) continue;
@@ -19,6 +25,7 @@ function mergeSales(obj, idx, keys) {
     const d = obj[real] || {}; const primary = d.alias_of || real;
     if (seen.has(primary)) continue; seen.add(primary);
     out.hit = true; out.qty += d.qty || 0; out.qty_first15 += d.qty_first15 || 0; out.qty_last15 += d.qty_last15 || 0; out.revenue += Number(d.revenue) || 0;
+    out.qty_sale += d.qty_sale || 0; out.qty_sale_first15 += d.qty_sale_first15 || 0; out.qty_sale_last15 += d.qty_sale_last15 || 0;
   }
   return out;
 }
@@ -36,7 +43,22 @@ export const DEFAULT_BORDER_CONFIG = {
   trend_min_revenue: 100000, trend_max_mult: 2.5,
   fba_preset: "normal", presets: {}, fba_per_model: true, fba_mult_max: 6,
   rslMode: "sale2_normal", fba_exclude_sale_days: true, fba_model_mult_mode: "recent",
+  rank_enabled: true, rank_rate_a: 0.35, rank_rate_b: 0.25, rank_rate_c: 0.20,
+  rank_fba_a: 7, rank_fba_b: 2, rank_rsl_a: 2, rank_rsl_b: 0.7,
+  rank_hysteresis: 0.1, bl_cap_mult: 1.25, rsl_exclude_sale_days: false, sale_rate_max: 1.0,
 };
+// ---- 商品ランク別の率（teps-2 src/sale.ts と同じ。2026-12-21〜）----
+const RANK_RATE_DEFAULT = { A: 0.35, B: 0.25, C: 0.20 };
+export const rankOn = (cfg) => cfg.rank_enabled !== false;
+export const rankPlain = (daily, a, b) => (daily >= a ? "A" : daily >= b ? "B" : "C");
+export function rankRate(cfg, rank) {
+  const v = rank === "A" ? cfg.rank_rate_a : rank === "B" ? cfg.rank_rate_b : cfg.rank_rate_c;
+  return typeof v === "number" && v > 0 ? v : RANK_RATE_DEFAULT[rank];
+}
+const asRank = (v) => (v === "A" || v === "B" || v === "C" ? v : undefined);
+// セール倍率を掛けたあとの率の上限（既定 100%。0 で無効）
+export function capRate(cfg, rate) { const mx = cfg.sale_rate_max ?? 1.0; return mx > 0 ? Math.min(mx, rate) : rate; }
+const rankRatesLabel = (cfg, mult = 1) => ["A", "B", "C"].map((k) => `${k}${Math.round(capRate(cfg, rankRate(cfg, k) * mult) * 100)}%`).join("・");
 const DEFAULT_MULT_MAX = 6, MIN_NORMAL_DAYS = 10;
 
 // ---- teps-2 src/sale.ts と同じ ----
@@ -74,16 +96,25 @@ export function rslMultiplier(cfg, model) {
   return typeof g === "number" && g > 0 ? g : 1;
 }
 // Amazon の 30 日売上を「セール日を除いた通常日の平均 × 30 日」に換算する（w = ec_sales/amazon の窓の情報）
-export function normalizeAmazon(r, w, cfg) {
-  const raw = { total30: r.amazon30 || 0, first15: r.amazonFirst15 || 0, last15: r.amazonLast15 || 0 };
-  if (cfg.fba_exclude_sale_days === false || !w || !(w.saleDays > 0)) return raw;
+//   teps-2 src/sale.ts の normalizeWindow と同じ
+function normalizeWindow(raw, sale, w, enabled) {
+  if (!enabled || !w || !(w.saleDays > 0)) return raw;
   const days = w.windowDays || 30, half = days / 2;
   if (days - w.saleDays < MIN_NORMAL_DAYS) return raw;
   const scale = (qty, saleQty, saleD, span) => { const nd = span - saleD; return nd > 0 ? Math.max(0, qty - saleQty) / nd * span : qty; };
-  const total30 = scale(raw.total30, r.amazonSaleQty || 0, w.saleDays, days);
-  const first15 = half - w.saleDaysFirst15 >= 3 ? scale(raw.first15, r.amazonSaleFirst15 || 0, w.saleDaysFirst15, half) : total30 / 2;
-  const last15 = half - w.saleDaysLast15 >= 3 ? scale(raw.last15, r.amazonSaleLast15 || 0, w.saleDaysLast15, half) : total30 / 2;
+  const total30 = scale(raw.total30, sale.total30, w.saleDays, days);
+  const first15 = half - w.saleDaysFirst15 >= 3 ? scale(raw.first15, sale.first15, w.saleDaysFirst15, half) : total30 / 2;
+  const last15 = half - w.saleDaysLast15 >= 3 ? scale(raw.last15, sale.last15, w.saleDaysLast15, half) : total30 / 2;
   return { total30, first15, last15 };
+}
+export function normalizeAmazon(r, w, cfg) {
+  return normalizeWindow({ total30: r.amazon30 || 0, first15: r.amazonFirst15 || 0, last15: r.amazonLast15 || 0 },
+    { total30: r.amazonSaleQty || 0, first15: r.amazonSaleFirst15 || 0, last15: r.amazonSaleLast15 || 0 }, w, cfg.fba_exclude_sale_days !== false);
+}
+// RSL 側（楽天1+楽天2+Yahoo+Qoo10+Shopify）の同じ換算。rsl_exclude_sale_days が ON のときだけ（既定 OFF）。窓は ec_sales/rakuten1
+export function normalizeRsl(r, w, cfg) {
+  return normalizeWindow({ total30: r.rslSales30 || 0, first15: r.rslFirst15 || 0, last15: r.rslLast15 || 0 },
+    { total30: r.rslSaleQty || 0, first15: r.rslSaleFirst15 || 0, last15: r.rslSaleLast15 || 0 }, w, cfg.rsl_exclude_sale_days === true);
 }
 
 // teps-2 App.tsx calcAuto と同じ（トレンドは売上金額が一定以上の SKU だけ・上限つき）
@@ -94,33 +125,54 @@ export function calcAuto(total30, first15, last15, rev30, baseRate, trendCoef, c
     if (first15 > 0) factor = Math.min(maxMult, 1 + trendCoef * Math.max(0, last15 / first15 - 1.0));
     else if (last15 > 0) factor = maxMult;
   }
-  return Math.max(2, Math.ceil(total30 * baseRate * factor + (cfg.buffer_unsent || 0) + (cfg.buffer_bulk || 0)));
+  // いまのペースでの上限（2026-12-21〜）: トレンドで上乗せした BL は「後半15日×2 × 率 × bl_cap_mult」まで。トレンドなしの BL より下げない。0 で無効
+  const capMult = Math.max(0, cfg.bl_cap_mult ?? 1.25);
+  let v = total30 * baseRate * factor;
+  if (factor > 1 && capMult > 0) v = Math.min(v, Math.max(total30 * baseRate, last15 * 2 * baseRate * capMult));
+  return Math.max(2, Math.ceil(v + (cfg.buffer_unsent || 0) + (cfg.buffer_bulk || 0)));
 }
 
-// ctx = { window: ec_sales/amazon の窓の情報, summary: sale_stats/_summary }
+// ctx = { window: ec_sales/amazon の窓, rslWindow: ec_sales/rakuten1 の窓, summary: sale_stats/_summary, rank: sale_stats/bl_rank の {f, r}（この SKU の分） }
+//   teps-2 App.tsx の blMap と同じ。RSL の「セール前」モード（sale2_pre）は teps-2 で 2026-12-21 に廃止
 export function calcBL(r, cfg, ctx = {}) {
   const model = baseOf(r.code);
   const mult = fbaMultiplier(cfg, model, ctx.summary || null);
   const az = normalizeAmazon(r, ctx.window, cfg);
-  const fba = calcAuto(az.total30, az.first15, az.last15, r.amazonRev30 || 0, (cfg.sale1_normal_rate || 0) * mult, cfg.sale1_normal_trend || 0, cfg);
-  const pre = cfg.rslMode === "sale2_pre";
-  const rate = (pre ? cfg.sale2_pre_rate : cfg.sale2_normal_rate) * rslMultiplier(cfg, model);
-  const rsl = calcAuto(r.rslSales30 || 0, r.rslFirst15 || 0, r.rslLast15 || 0, r.rslRev30 || 0, rate, (pre ? cfg.sale2_pre_trend : cfg.sale2_normal_trend) || 0, cfg);
-  return { fba, rsl, fbaMult: mult };
+  const rs = normalizeRsl(r, ctx.rslWindow, cfg);
+  const useRank = rankOn(cfg), rk = ctx.rank || {};
+  const fbaRank = useRank ? (asRank(rk.f) || rankPlain(az.total30 / 30, cfg.rank_fba_a ?? 7, cfg.rank_fba_b ?? 2)) : null;
+  const rslRank = useRank ? (asRank(rk.r) || rankPlain(rs.total30 / 30, cfg.rank_rsl_a ?? 2, cfg.rank_rsl_b ?? 0.7)) : null;
+  const fbaBase = fbaRank ? rankRate(cfg, fbaRank) : (cfg.sale1_normal_rate || 0);
+  const fba = calcAuto(az.total30, az.first15, az.last15, r.amazonRev30 || 0, capRate(cfg, fbaBase * mult), cfg.sale1_normal_trend || 0, cfg);
+  const rslBase = rslRank ? rankRate(cfg, rslRank) : (cfg.sale2_normal_rate || 0);
+  const rsl = calcAuto(rs.total30, rs.first15, rs.last15, r.rslRev30 || 0, capRate(cfg, rslBase * rslMultiplier(cfg, model)), cfg.sale2_normal_trend || 0, cfg);
+  return { fba, rsl, fbaMult: mult, fbaRank, rslRank };
 }
+
+// teps-2 が BL そのものを公開するようになったら、それを使う（teps-2 側の式が変わっても自動で追随する）
+//   置き場所: sale_stats/bl_values = { updated_at: ISO文字列, skus: { SKU: { f: FBA BL, r: RSL BL } } }
+//   無い・古い（PUBLISHED_BL_MAX_HOURS 時間以上前）・その SKU が載っていない時は、上の式で計算する
+const PUBLISHED_BL_MAX_HOURS = 6;
+const win4 = (d) => (d ? { saleDays: Number(d.sale_days_in_window) || 0, saleDaysFirst15: Number(d.sale_days_first15) || 0, saleDaysLast15: Number(d.sale_days_last15) || 0, windowDays: Number(d.window_days) || 30 } : null);
 
 // teps-2 から「UF在庫」グループの商品を集める → { rows: {code: {...}}, info }
 export async function fetchRpSource() {
   const master = await tepsList("sku_master");
   const channels = ["shopify", "rakuten1", "rakuten2", "yahoo", "qoo10", "amazon"];
-  const sales = {}, times = {}; let win = null;
+  const sales = {}, times = {}; let win = null, rslWin = null;
   for (const ch of channels) {
     const d = await tepsGetDoc(`ec_sales/${ch}`);
     sales[ch] = (d && d.skus) || {}; times[ch] = (d && d.updated_at) || null;
-    if (ch === "amazon" && d) win = { saleDays: Number(d.sale_days_in_window) || 0, saleDaysFirst15: Number(d.sale_days_first15) || 0, saleDaysLast15: Number(d.sale_days_last15) || 0, windowDays: Number(d.window_days) || 30 };
+    if (ch === "amazon" && d) win = win4(d);
+    if (ch === "rakuten1" && d) rslWin = win4(d);
   }
   // 品番ごとのセール実績倍率（セールプリセットで使う。読めなければ種別全体の倍率）
   let summary = null; try { summary = await tepsGetDoc("sale_stats/_summary"); } catch (e) { console.warn("[rp] sale_stats/_summary を読めませんでした（種別全体の倍率を使います）:", e.message); }
+  // 商品ランク（teps-2 の同期が毎時判定。入れ替わり防止つき）。読めなければ境目そのままで判定する
+  let rankMap = {}; try { rankMap = ((await tepsGetDoc("sale_stats/bl_rank")) || {}).skus || {}; } catch (e) { console.warn("[rp] sale_stats/bl_rank を読めませんでした（境目そのままで判定します）:", e.message); }
+  // teps-2 が公開した BL（まだ無ければ null）
+  let pub = null; try { const d = await tepsGetDoc("sale_stats/bl_values"); const t = d && Date.parse(d.updated_at || ""); if (d && d.skus && t && Date.now() - t < PUBLISHED_BL_MAX_HOURS * 3600000) pub = d.skus; } catch (e) { /* 無ければ自前の式 */ }
+  let pubUsed = 0, pubDiff = 0;
   const uf = await tepsGetDoc("inventory/uf");
   const rsl = (await tepsGetDoc("inventory/rsl")) || (await tepsGetDoc("inventory/rakuten2"));
   const bc = (await tepsGetDoc("admin_settings/border_config")) || {};
@@ -187,25 +239,39 @@ export async function fetchRpSource() {
       amazonSaleQty: (amz && amz.qty_sale) || 0, amazonSaleFirst15: (amz && amz.qty_sale_first15) || 0, amazonSaleLast15: (amz && amz.qty_sale_last15) || 0,
       rslSales30: r1.qty + r2.qty + q10 + yahoo.qty + shop.qty,
       rslFirst15: sum("qty_first15"), rslLast15: sum("qty_last15"), rslRev30: sum("revenue"),
+      rslSaleQty: sum("qty_sale"), rslSaleFirst15: sum("qty_sale_first15"), rslSaleLast15: sum("qty_sale_last15"),
       fbaStock: Number(data.fba_stock) || 0,
       fbaInbound: amazonSku ? (inbound[amazonSku.toUpperCase()] || 0) : 0,
       rslStock: Number(rslItems[r1key.toLowerCase()] ?? rslItems[r2key.toLowerCase()] ?? data.rsl_stock ?? 0) || 0,
       ufStock: ufItems[code] || 0,
       ufCarton: ufCartons[code] || null,
     };
-    const bl = calcBL(r, cfg, { window: win, summary });
+    const bl = calcBL(r, cfg, { window: win, rslWindow: rslWin, summary, rank: rankMap[sku] || rankMap[code] });
     r.fbaBL = bl.fba; r.rslBL = bl.rsl; r.fbaMult = bl.fbaMult;   // fbaMult = この品番に掛けたセール倍率（1 = 通常）
+    if (bl.fbaRank) r.fbaRank = bl.fbaRank; if (bl.rslRank) r.rslRank = bl.rslRank;
+    const p = pub && (pub[sku] || pub[code]);
+    if (p && Number.isFinite(Number(p.f)) && Number.isFinite(Number(p.r))) {   // teps-2 が公開した BL を優先
+      if (Number(p.f) !== bl.fba || Number(p.r) !== bl.rsl) pubDiff++;
+      r.fbaBL = Number(p.f); r.rslBL = Number(p.r); pubUsed++;
+    }
     rows[code] = r;
   }
+  if (pub) console.log(`[rp] BL: teps-2 が公開した値を使用 ${pubUsed}件（うち自前の式と違う ${pubDiff}件 → 違いが多ければ teps-2 の式が変わっています）`);
+  const fbaLabel = activePreset(cfg) === "normal"
+    ? (rankOn(cfg) ? `通常（ランク別 ${rankRatesLabel(cfg)}）` : `通常（${Math.round((cfg.sale1_normal_rate || 0) * 100)}%）`)
+    : `${activePreset(cfg)} ×${(cfg.presets && cfg.presets[activePreset(cfg)] && cfg.presets[activePreset(cfg)].fba_mult) || 1}${cfg.fba_per_model !== false ? "（品番別）" : ""}`;
+  const rm = rslMultiplier(cfg, "");
+  const rslLabel = (rankOn(cfg) ? `ランク別 ${rankRatesLabel(cfg)}` : `通常（${Math.round((cfg.sale2_normal_rate || 0) * 100)}%）`) + (rm !== 1 ? ` ×${rm.toFixed(1)}` : "");
   return {
     rows,
     info: {
+      blSource: pub ? "teps2" : "formula", blPublishedDiff: pub ? pubDiff : null,
       ufUpdated: (uf && uf.updated_at) || null,
       rslUpdated: (rsl && rsl.updated_at) || null,
       salesUpdated: times,
       fbaInboundAvailable,
       // 画面の「BLモード」表示用。FBA はセールプリセット（通常なら「通常（○%）」）、RSL は月2回セールのモード
-      borderMode: { fba: activePreset(cfg) === "normal" ? `通常（${Math.round((cfg.sale1_normal_rate || 0) * 100)}%）` : `${activePreset(cfg)} ×${(cfg.presets && cfg.presets[activePreset(cfg)] && cfg.presets[activePreset(cfg)].fba_mult) || 1}${cfg.fba_per_model !== false ? "（品番別）" : ""}`, rsl: cfg.rslMode },
+      borderMode: { fba: fbaLabel, rsl: rslLabel },
       saleWindow: win,
     },
   };
